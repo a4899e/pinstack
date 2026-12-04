@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 
 from pinstack.core import Checker, Finding, FileIndex
 
@@ -100,6 +101,11 @@ def _tokens(line: str) -> list[tuple[str, bool]]:
             tokens.append((line[i:j], False))
             i = j
     return tokens
+
+
+# A directory target is checked for containment only when it is printable ASCII, so what the
+# checker resolves is byte for byte what Go opens; anything else is reported, not guessed at.
+_PLAIN_PATH = re.compile(r"[ -~]+")
 
 
 def _is_local_path(target: str) -> bool:
@@ -297,6 +303,21 @@ class GoChecker(Checker):
                 target = replaces.get((dep, version)) or replaces.get((dep, ""))
                 if target is not None:
                     if _is_local_path(target[0]):
+                        if not _PLAIN_PATH.fullmatch(target[0]):
+                            findings.append(
+                                Finding(
+                                    checker=self.name,
+                                    path=os.path.relpath(mod_path, root),
+                                    line=0,
+                                    message="go.mod replaces {} with the directory {!r}, which "
+                                    "cannot be checked: only printable ASCII paths are "
+                                    "verified to lie inside the scanned tree".format(
+                                        dep, target[0]
+                                    ),
+                                    integrity=True,
+                                )
+                            )
+                            continue
                         if _is_outside(target[0], dir_path, root):
                             findings.append(
                                 Finding(

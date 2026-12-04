@@ -331,3 +331,10 @@ class TestGoReplaceResolution:
         monkeypatch.setattr(go.os.path, "commonpath", other_drive)
         findings = _tree_with("./dep", {})
         assert any("outside" in m for m in findings), findings
+
+    def test_a_target_with_unusual_characters_is_not_exempted(self):
+        # Bytes that do not survive decoding, or characters a path check cannot reason about,
+        # are reported rather than guessed at.
+        for target in ('"./dep\\xff"', '"./d\\u00e9p"', '"./dep\\x00"'):
+            findings = _tree_with(target, {})
+            assert any("cannot be checked" in m for m in findings), (target, findings)
