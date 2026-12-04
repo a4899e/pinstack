@@ -62,7 +62,8 @@ def _tokens(line: str) -> list[tuple[str, bool]]:
     """Split one go.mod line into (token, quoted) pairs, as Go's go.mod lexer reads it.
 
     Strings are "interpreted" (escapes decoded) or `raw`; "//" starts a comment only outside
-    them; "=>" and parentheses are tokens of their own.
+    them; parentheses are tokens of their own, and so is "=>" where a token starts. Inside an
+    unquoted token "=>" is part of it, as Go reads `./dep=>fork`.
     """
     tokens: list[tuple[str, bool]] = []
     i, n = 0, len(line)
@@ -93,7 +94,7 @@ def _tokens(line: str) -> list[tuple[str, bool]]:
                 j < n
                 and not line[j].isspace()
                 and line[j] not in '"`()'
-                and not line.startswith(("=>", "//"), j)
+                and not line.startswith("//", j)
             ):
                 j += 1
             tokens.append((line[i:j], False))
@@ -123,13 +124,20 @@ def _is_outside(target: str, gomod_dir: str, root: str) -> bool:
 
     Absolute targets (a leading slash or backslash, or a drive letter) are outside: what they
     hold depends on the machine that builds, not on the repository. Symlinks are resolved, so
-    a link inside the tree that points out of it is outside too.
+    a link inside the tree that points out of it is outside too, and so is a target on another
+    drive.
     """
     if target.startswith(("/", "\\")) or target[1:2] == ":":
         return True
-    resolved = os.path.realpath(os.path.join(gomod_dir, target.replace("\\", "/")))
+    # Go cleans ".." lexically (filepath.Join) before it opens the directory, so clean first and
+    # resolve symlinks after.
+    joined = os.path.normpath(os.path.join(gomod_dir, target.replace("\\", "/")))
+    resolved = os.path.realpath(joined)
     top = os.path.realpath(root)
-    return os.path.commonpath([top, resolved]) != top
+    try:
+        return os.path.commonpath([top, resolved]) != top
+    except ValueError:  # on different drives
+        return True
 
 
 def _parse_gomod(

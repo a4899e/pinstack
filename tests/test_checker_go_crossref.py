@@ -279,3 +279,55 @@ class TestGoQuotedTokens:
                 "replace github.com/a/one => {} // another\n".format(target)
             )
             assert _stale({"go.mod": gomod, "go.sum": _SUM}) == [], target
+
+
+def _tree_with(target, links, dirs=()):
+    # type: (str, dict, tuple) -> list
+    """Scan root/app with a replace of github.com/x/dep => target.
+
+    links maps names in app to symlink targets ("{app}" expands to app's path); dirs are made
+    in app first.
+    """
+    root = tempfile.mkdtemp()
+    app = os.path.join(root, "app")
+    os.mkdir(app)
+    for d in dirs:
+        os.makedirs(os.path.join(app, d))
+    for name, dest in links.items():
+        dest = dest.replace("{app}", app)
+        os.symlink(dest, os.path.join(app, name))
+    gomod = (
+        "module example.com/app\n\ngo 1.21\n\n"
+        "require github.com/x/dep v1.0.0\n\n"
+        "replace github.com/x/dep => {}\n".format(target)
+    )
+    for name, content in {"go.mod": gomod, "go.sum": _SUM}.items():
+        with open(os.path.join(app, name), "w") as fh:
+            fh.write(content)
+    return [f.message for f in GoChecker().check({app: {"go.mod", "go.sum"}}, root)]
+
+
+class TestGoReplaceResolution:
+    def test_dot_dot_is_cleaned_before_symlinks_as_go_does(self):
+        # Go cleans ./link/../dep to ./dep, which points outside the tree. Resolving the link
+        # first would give a/dep, inside it.
+        outside = tempfile.mkdtemp()
+        findings = _tree_with(
+            "./link/../dep", {"link": "{app}/a/b", "dep": outside}, dirs=("a/b",)
+        )
+        assert any("outside" in m for m in findings), findings
+
+    def test_arrow_inside_an_unquoted_path_is_part_of_it(self):
+        outside = tempfile.mkdtemp()
+        findings = _tree_with("./dep=>fork", {"dep=>fork": outside})
+        assert any("outside" in m and "./dep=>fork" in m for m in findings), findings
+
+    def test_a_target_on_another_drive_is_outside(self, monkeypatch):
+        import pinstack.checkers.go as go
+
+        def other_drive(paths):
+            raise ValueError("Paths don't have the same drive")
+
+        monkeypatch.setattr(go.os.path, "commonpath", other_drive)
+        findings = _tree_with("./dep", {})
+        assert any("outside" in m for m in findings), findings
