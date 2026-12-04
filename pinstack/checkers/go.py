@@ -8,38 +8,111 @@ import re
 from pinstack.core import Checker, Finding, FileIndex
 
 
-def _parse_gomod_deps(path: str) -> list[str]:
-    """Return list of module names from require directives in go.mod."""
-    deps: list[str] = []
+def _strip_comment(line: str) -> str:
+    return line.split("//", 1)[0].strip()
+
+
+def _unquote(token: str) -> str:
+    """go.mod allows module paths and versions as Go strings: "interpreted" or `raw`."""
+    if len(token) >= 2 and token[0] == token[-1] == "`":
+        return token[1:-1]
+    if len(token) >= 2 and token[0] == token[-1] == '"':
+        return token[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return token
+
+
+def _is_local_path(target: str) -> bool:
+    """True if a replace target is a directory, in Unix or Windows syntax, as Go decides it.
+
+    go.mod files move between systems, so Go accepts both (modfile.IsDirectoryPath).
+    """
+    return (
+        target in (".", "..")
+        or target.startswith(("./", ".\\", "../", "..\\", "/", "\\"))
+        or (
+            len(target) >= 2
+            and target[0].isascii()
+            and target[0].isalpha()
+            and target[1] == ":"
+        )
+    )
+
+
+def _is_outside(target: str, gomod_dir: str, root: str) -> bool:
+    """True if a directory replace target lies outside the scanned tree.
+
+    Absolute targets (a leading slash or backslash, or a drive letter) are outside: what they
+    hold depends on the machine that builds, not on the repository.
+    """
+    if target.startswith(("/", "\\")) or target[1:2] == ":":
+        return True
+    resolved = os.path.normpath(os.path.join(gomod_dir, target.replace("\\", "/")))
+    top = os.path.normpath(os.path.abspath(root))
+    return os.path.commonpath([top, os.path.abspath(resolved)]) != top
+
+
+def _parse_gomod(
+    path: str,
+) -> tuple[list[tuple[str, str]], dict[tuple[str, str], tuple[str, str]]]:
+    """Return go.mod's requirements and replacements.
+
+    Requirements are (module, version) pairs from `require` directives. Replacements map
+    (module, version) to (target, target version); the version key is "" when the directive
+    replaces every version, and the target version is "" when the target is a directory.
+    """
+    requires: list[tuple[str, str]] = []
+    replaces: dict[tuple[str, str], tuple[str, str]] = {}
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             lines = fh.readlines()
     except OSError:
-        return deps
+        return requires, replaces
 
-    in_block = False
+    block = ""
     for raw_line in lines:
-        line = raw_line.strip()
-        if line.startswith("//"):
+        line = _strip_comment(raw_line)
+        if not line:
             continue
-        if in_block:
+        if block:
             if line == ")":
-                in_block = False
+                block = ""
                 continue
-            # Lines inside require(...) block: "module version [// indirect]"
-            parts = line.split()
-            if parts and not parts[0].startswith("//"):
-                deps.append(parts[0])
+            body = line
         else:
-            if line == "require (":
-                in_block = True
-                continue
-            # Single-line: "require module version"
-            m = re.match(r"^require\s+(\S+)\s+", line)
+            m = re.match(r"^(require|replace)\s*\($", line)
             if m:
-                deps.append(m.group(1))
+                block = m.group(1)
+                continue
+            m = re.match(r"^(require|replace)\s+(.*)$", line)
+            if not m:
+                continue
+            directive, body = m.group(1), m.group(2)
+            if directive == "require":
+                parts = [_unquote(p) for p in body.split()]
+                if len(parts) >= 2:
+                    requires.append((parts[0], parts[1]))
+                continue
+            _add_replace(replaces, body)
+            continue
+        if block == "require":
+            parts = [_unquote(p) for p in body.split()]
+            if len(parts) >= 2:
+                requires.append((parts[0], parts[1]))
+        elif block == "replace":
+            _add_replace(replaces, body)
 
-    return deps
+    return requires, replaces
+
+
+def _add_replace(replaces: dict[tuple[str, str], tuple[str, str]], body: str) -> None:
+    """Record one replace directive's body: `old [version] => new [version]`."""
+    if "=>" not in body:
+        return
+    left, right = ([_unquote(p) for p in side.split()] for side in body.split("=>", 1))
+    if not left or not right:
+        return
+    key = (left[0], left[1] if len(left) > 1 else "")
+    replaces[key] = (right[0], right[1] if len(right) > 1 else "")
 
 
 def _parse_gosum_modules(path: str) -> set[str]:
@@ -129,12 +202,31 @@ class GoChecker(Checker):
                         )
                     )
 
-            # Cross-reference: every go.mod dep must appear in go.sum
-            gomod_deps = _parse_gomod_deps(mod_path)
+            # Cross-reference: every go.mod requirement must appear in go.sum, as the module
+            # that replaces it if a replace directive applies. A module replaced by a directory
+            # is read from the file system and has no go.sum line.
+            requires, replaces = _parse_gomod(mod_path)
             gosum_modules = _parse_gosum_modules(sum_path)
 
             missing: list[str] = []
-            for dep in gomod_deps:
+            for dep, version in requires:
+                target = replaces.get((dep, version)) or replaces.get((dep, ""))
+                if target is not None:
+                    if _is_local_path(target[0]):
+                        if _is_outside(target[0], dir_path, root):
+                            findings.append(
+                                Finding(
+                                    checker=self.name,
+                                    path=os.path.relpath(mod_path, root),
+                                    line=0,
+                                    message="go.mod replaces {} with {}, a directory outside the "
+                                    "scanned tree: no commit of this repository pins that "
+                                    "code".format(dep, target[0]),
+                                    integrity=True,
+                                )
+                            )
+                        continue
+                    dep = target[0]
                 if dep not in gosum_modules and (dep + "/go.mod") not in gosum_modules:
                     missing.append(dep)
             if missing:

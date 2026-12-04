@@ -135,3 +135,110 @@ class TestGoModRequireBlockParsed:
                 len(cross_ref), [f.message for f in cross_ref]
             )
         )
+
+
+def _stale(files):
+    # type: (dict) -> list
+    tmpdir = tempfile.mkdtemp()
+    index = _make_index(tmpdir, files)
+    return [f.message for f in GoChecker().check(index, tmpdir) if "stale" in f.message]
+
+
+_SUM = "github.com/other/thing v0.1.0 h1:abc=\ngithub.com/other/thing v0.1.0/go.mod h1:def=\n"
+
+
+class TestGoReplaceDirectives:
+    """A replace directive changes which module go.sum must hold for a requirement."""
+
+    def test_local_directory_replacement_needs_no_gosum_line(self):
+        # Go reads a module replaced by a directory from the file system and records no hash.
+        for target in ("./vendor/dep", "./dep"):
+            gomod = (
+                "module example.com/app\n\ngo 1.21\n\n"
+                "require github.com/local/dep v1.2.3\n\n"
+                "replace github.com/local/dep => {}\n".format(target)
+            )
+            assert _stale({"go.mod": gomod, "go.sum": _SUM}) == [], target
+
+    def test_local_replacement_in_a_block_and_for_the_required_version(self):
+        gomod = (
+            "module example.com/app\n\ngo 1.21\n\n"
+            "require (\n\tgithub.com/a/one v1.0.0\n\tgithub.com/b/two v2.0.0 // indirect\n)\n\n"
+            "replace (\n\tgithub.com/a/one => ../one\n\tgithub.com/b/two v2.0.0 => ../two\n)\n"
+        )
+        assert _stale({"go.mod": gomod, "go.sum": _SUM}) == []
+
+    def test_local_replacement_of_another_version_does_not_exempt_the_requirement(self):
+        gomod = (
+            "module example.com/app\n\ngo 1.21\n\n"
+            "require github.com/a/one v1.0.0\n\n"
+            "replace github.com/a/one v0.9.0 => ../one\n"
+        )
+        msgs = _stale({"go.mod": gomod, "go.sum": _SUM})
+        assert any("github.com/a/one" in m for m in msgs), msgs
+
+    def test_module_replacement_needs_the_replacement_in_gosum(self):
+        gomod = (
+            "module example.com/app\n\ngo 1.21\n\n"
+            "require github.com/a/one v1.0.0\n\n"
+            "replace github.com/a/one => github.com/fork/one v1.0.1\n"
+        )
+        missing = _stale({"go.mod": gomod, "go.sum": _SUM})
+        assert any("github.com/fork/one" in m for m in missing), missing
+        present = _stale(
+            {
+                "go.mod": gomod,
+                "go.sum": _SUM + "github.com/fork/one v1.0.1/go.mod h1:x=\n",
+            }
+        )
+        assert present == [], present
+
+    def test_windows_and_quoted_directory_replacements(self):
+        # Go accepts both path syntaxes in go.mod, and quoted module paths and targets.
+        gomod = (
+            "module example.com/app\n\ngo 1.21\n\n"
+            'require (\n\tgithub.com/a/one v1.0.0\n\t"github.com/b/two" v2.0.0\n)\n\n'
+            'replace (\n\tgithub.com/a/one => ..\\one\n\t"github.com/b/two" => "./two"\n)\n'
+        )
+        assert _stale({"go.mod": gomod, "go.sum": _SUM}) == []
+
+    def test_quoted_requirement_matches_gosum(self):
+        gomod = 'module example.com/app\n\ngo 1.21\n\nrequire "github.com/other/thing" v0.1.0\n'
+        assert _stale({"go.mod": gomod, "go.sum": _SUM}) == []
+
+
+class TestGoReplaceOutsideRepository:
+    """A directory outside the scanned tree is code no commit of the repository pins."""
+
+    def _findings(self, target):
+        # type: (str) -> list
+        root = tempfile.mkdtemp()
+        app = os.path.join(root, "app")
+        os.mkdir(app)
+        gomod = (
+            "module example.com/app\n\ngo 1.21\n\n"
+            "require github.com/x/dep v1.0.0\n\n"
+            "replace github.com/x/dep => {}\n".format(target)
+        )
+        for name, content in {"go.mod": gomod, "go.sum": _SUM}.items():
+            with open(os.path.join(app, name), "w") as fh:
+                fh.write(content)
+        return GoChecker().check({app: {"go.mod", "go.sum"}}, root)
+
+    def test_directory_inside_the_tree_is_accepted(self):
+        assert self._findings("../vendored") == []
+
+    def test_directory_outside_the_tree_is_a_finding(self):
+        for target in (
+            "../../elsewhere",
+            "/opt/src/dep",
+            "C:/src/dep",
+            "\\\\host\\share\\dep",
+        ):
+            findings = self._findings(target)
+            assert len(findings) == 1, (target, [f.message for f in findings])
+            assert (
+                "outside" in findings[0].message
+                and "github.com/x/dep" in findings[0].message
+            )
+            assert findings[0].integrity
