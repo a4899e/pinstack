@@ -338,3 +338,26 @@ class TestGoReplaceResolution:
         for target in ('"./dep\\xff"', '"./d\\u00e9p"', '"./dep\\x00"'):
             findings = _tree_with(target, {})
             assert any("cannot be checked" in m for m in findings), (target, findings)
+
+
+class TestGoModLineHandling:
+    def _check(self, tail):
+        # type: (bytes) -> list
+        root = tempfile.mkdtemp()
+        with open(os.path.join(root, "go.mod"), "wb") as fh:
+            fh.write(b"module example.com/app\ngo 1.21\n" + tail)
+        with open(os.path.join(root, "go.sum"), "w") as fh:
+            fh.write("example.com/other v1.0.0 h1:abc=\n")
+        return [
+            f.message for f in GoChecker().check({root: {"go.mod", "go.sum"}}, root)
+        ]
+
+    def test_a_carriage_return_does_not_end_a_comment(self):
+        # Go ends a // comment only at \n, so the replace below is part of the comment.
+        msgs = self._check(
+            b"require example.com/dep v1.0.0\n// comment\rreplace example.com/dep => ./local\n"
+        )
+        assert any("example.com/dep" in m for m in msgs), msgs
+
+    def test_empty_blocks_hold_no_requirements(self):
+        assert self._check(b"require ()\nreplace ()\n") == []

@@ -158,8 +158,9 @@ def _parse_gomod(
     requires: list[tuple[str, str]] = []
     replaces: dict[tuple[str, str], tuple[str, str]] = {}
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            lines = fh.readlines()
+        # newline="": Go ends a line, and so a // comment, only at "\n"; a bare "\r" is not one.
+        with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+            lines = fh.read().split("\n")
     except OSError:
         return requires, replaces
 
@@ -178,6 +179,8 @@ def _parse_gomod(
             if len(tokens) == 2 and tokens[1] == ("(", False):
                 block = first
                 continue
+            if len(tokens) == 3 and tokens[1:] == [("(", False), (")", False)]:
+                continue  # an empty block
             directive, args = first, tokens[1:]
         else:
             continue
