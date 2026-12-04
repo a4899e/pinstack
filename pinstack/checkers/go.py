@@ -3,22 +3,102 @@
 from __future__ import annotations
 
 import os
-import re
 
 from pinstack.core import Checker, Finding, FileIndex
 
 
-def _strip_comment(line: str) -> str:
-    return line.split("//", 1)[0].strip()
+_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+}
 
 
-def _unquote(token: str) -> str:
-    """go.mod allows module paths and versions as Go strings: "interpreted" or `raw`."""
-    if len(token) >= 2 and token[0] == token[-1] == "`":
-        return token[1:-1]
-    if len(token) >= 2 and token[0] == token[-1] == '"':
-        return token[1:-1].replace('\\"', '"').replace("\\\\", "\\")
-    return token
+def _decode_go_string(body: str) -> str:
+    """Decode the escapes of a Go interpreted string literal's body.
+
+    Returns the body unchanged if it holds an escape Go would reject.
+    """
+    out = bytearray()
+    i = 0
+    try:
+        while i < len(body):
+            c = body[i]
+            if c != "\\":
+                out += c.encode("utf-8")
+                i += 1
+                continue
+            e = body[i + 1]
+            if e in _ESCAPES:
+                out += _ESCAPES[e].encode("utf-8")
+                i += 2
+            elif e == "x":
+                out.append(int(body[i + 2 : i + 4], 16))
+                i += 4
+            elif e in "01234567":
+                out.append(int(body[i + 1 : i + 4], 8))
+                i += 4
+            elif e == "u":
+                out += chr(int(body[i + 2 : i + 6], 16)).encode("utf-8")
+                i += 6
+            elif e == "U":
+                out += chr(int(body[i + 2 : i + 10], 16)).encode("utf-8")
+                i += 10
+            else:
+                return body
+    except (IndexError, ValueError, OverflowError):
+        return body
+    return out.decode("utf-8", errors="replace")
+
+
+def _tokens(line: str) -> list[tuple[str, bool]]:
+    """Split one go.mod line into (token, quoted) pairs, as Go's go.mod lexer reads it.
+
+    Strings are "interpreted" (escapes decoded) or `raw`; "//" starts a comment only outside
+    them; "=>" and parentheses are tokens of their own.
+    """
+    tokens: list[tuple[str, bool]] = []
+    i, n = 0, len(line)
+    while i < n:
+        c = line[i]
+        if c.isspace():
+            i += 1
+        elif line.startswith("//", i):
+            break
+        elif c == '"':
+            j = i + 1
+            while j < n and line[j] != '"':
+                j += 2 if line[j] == "\\" else 1
+            tokens.append((_decode_go_string(line[i + 1 : j]), True))
+            i = j + 1
+        elif c == "`":
+            j = line.find("`", i + 1)
+            j = n if j < 0 else j
+            tokens.append((line[i + 1 : j], True))
+            i = j + 1
+        elif line.startswith("=>", i) or c in "()":
+            width = 2 if c == "=" else 1
+            tokens.append((line[i : i + width], False))
+            i += width
+        else:
+            j = i
+            while (
+                j < n
+                and not line[j].isspace()
+                and line[j] not in '"`()'
+                and not line.startswith(("=>", "//"), j)
+            ):
+                j += 1
+            tokens.append((line[i:j], False))
+            i = j
+    return tokens
 
 
 def _is_local_path(target: str) -> bool:
@@ -42,13 +122,14 @@ def _is_outside(target: str, gomod_dir: str, root: str) -> bool:
     """True if a directory replace target lies outside the scanned tree.
 
     Absolute targets (a leading slash or backslash, or a drive letter) are outside: what they
-    hold depends on the machine that builds, not on the repository.
+    hold depends on the machine that builds, not on the repository. Symlinks are resolved, so
+    a link inside the tree that points out of it is outside too.
     """
     if target.startswith(("/", "\\")) or target[1:2] == ":":
         return True
-    resolved = os.path.normpath(os.path.join(gomod_dir, target.replace("\\", "/")))
-    top = os.path.normpath(os.path.abspath(root))
-    return os.path.commonpath([top, os.path.abspath(resolved)]) != top
+    resolved = os.path.realpath(os.path.join(gomod_dir, target.replace("\\", "/")))
+    top = os.path.realpath(root)
+    return os.path.commonpath([top, resolved]) != top
 
 
 def _parse_gomod(
@@ -70,45 +151,40 @@ def _parse_gomod(
 
     block = ""
     for raw_line in lines:
-        line = _strip_comment(raw_line)
-        if not line:
+        tokens = _tokens(raw_line)
+        if not tokens:
             continue
+        first = tokens[0][0] if not tokens[0][1] else ""
         if block:
-            if line == ")":
+            if first == ")":
                 block = ""
                 continue
-            body = line
+            directive, args = block, tokens
+        elif first in ("require", "replace"):
+            if len(tokens) == 2 and tokens[1] == ("(", False):
+                block = first
+                continue
+            directive, args = first, tokens[1:]
         else:
-            m = re.match(r"^(require|replace)\s*\($", line)
-            if m:
-                block = m.group(1)
-                continue
-            m = re.match(r"^(require|replace)\s+(.*)$", line)
-            if not m:
-                continue
-            directive, body = m.group(1), m.group(2)
-            if directive == "require":
-                parts = [_unquote(p) for p in body.split()]
-                if len(parts) >= 2:
-                    requires.append((parts[0], parts[1]))
-                continue
-            _add_replace(replaces, body)
             continue
-        if block == "require":
-            parts = [_unquote(p) for p in body.split()]
-            if len(parts) >= 2:
-                requires.append((parts[0], parts[1]))
-        elif block == "replace":
-            _add_replace(replaces, body)
+        if directive == "require":
+            if len(args) >= 2:
+                requires.append((args[0][0], args[1][0]))
+        else:
+            _add_replace(replaces, args)
 
     return requires, replaces
 
 
-def _add_replace(replaces: dict[tuple[str, str], tuple[str, str]], body: str) -> None:
-    """Record one replace directive's body: `old [version] => new [version]`."""
-    if "=>" not in body:
+def _add_replace(
+    replaces: dict[tuple[str, str], tuple[str, str]], args: list[tuple[str, bool]]
+) -> None:
+    """Record one replace directive's tokens: `old [version] => new [version]`."""
+    if ("=>", False) not in args:
         return
-    left, right = ([_unquote(p) for p in side.split()] for side in body.split("=>", 1))
+    arrow = args.index(("=>", False))
+    left = [text for text, _ in args[:arrow]]
+    right = [text for text, _ in args[arrow + 1 :]]
     if not left or not right:
         return
     key = (left[0], left[1] if len(left) > 1 else "")

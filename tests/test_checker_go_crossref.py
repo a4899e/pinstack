@@ -242,3 +242,40 @@ class TestGoReplaceOutsideRepository:
                 and "github.com/x/dep" in findings[0].message
             )
             assert findings[0].integrity
+
+    def test_symlink_leaving_the_tree_is_a_finding(self):
+        root = tempfile.mkdtemp()
+        outside = tempfile.mkdtemp()
+        app = os.path.join(root, "app")
+        os.mkdir(app)
+        os.symlink(outside, os.path.join(app, "linked"))
+        gomod = (
+            "module example.com/app\n\ngo 1.21\n\n"
+            "require github.com/x/dep v1.0.0\n\n"
+            "replace github.com/x/dep => ./linked\n"
+        )
+        for name, content in {"go.mod": gomod, "go.sum": _SUM}.items():
+            with open(os.path.join(app, name), "w") as fh:
+                fh.write(content)
+        findings = GoChecker().check({app: {"go.mod", "go.sum"}}, root)
+        assert [f for f in findings if "outside" in f.message], [
+            f.message for f in findings
+        ]
+
+    def test_escaped_quoted_target_leaving_the_tree_is_a_finding(self):
+        # Go decodes \x2e as "." before using the path.
+        findings = self._findings('"./\\x2e\\x2e/\\x2e\\x2e/outside"')
+        assert [f for f in findings if "outside" in f.message], [
+            f.message for f in findings
+        ]
+
+
+class TestGoQuotedTokens:
+    def test_quoted_target_with_a_space_or_double_slash_is_one_directory(self):
+        for target in ('"./local dep"', '"./local//dep"', "`./local dep`"):
+            gomod = (
+                "module example.com/app\n\ngo 1.21\n\n"
+                "require github.com/a/one v1.0.0 // a comment\n\n"
+                "replace github.com/a/one => {} // another\n".format(target)
+            )
+            assert _stale({"go.mod": gomod, "go.sum": _SUM}) == [], target
