@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.2 (2026-12-04)
+
+This release fixes false reports from the Go checker when `go.mod` has `replace` directives. Nothing else changes. pinstack still has no runtime dependencies and still runs on Python 3.9 and later.
+
+### Fixed
+
+- **A module replaced by a directory no longer makes `go.sum` look stale.** Go reads such a module from the file system, so it has no `go.sum` line, but the checker reported a correct `go.mod`/`go.sum` pair as stale (for example, with `replace github.com/example/mod => ../mod`). The checker now reads `replace` directives, single-line and in blocks, for one version or all of them:
+  - a directory inside the scanned tree needs no `go.sum` line;
+  - a module replaced by another module needs the replacing module in `go.sum`, not the replaced one.
+- **`go.mod` is read the way Go reads it.** Quoted and raw string tokens are unquoted and their escapes decoded, a `//` starts a comment only outside a string, lines end only at `\n`, and `require ()` and `replace ()` are empty blocks.
+
+### Changed
+
+- **A directory replacement outside the scanned tree is reported.** An absolute path, a drive letter, or a relative path that leaves the tree (after `..` is cleaned and symlinks are resolved, in that order, as Go does) names code that no commit of the repository pins. The checker reports it as an integrity finding.
+- **A directory replacement that is not printable ASCII is reported** as one that cannot be checked, rather than guessed at: its decoded form may not be the path Go opens.
+
 ## 0.4.1 (2026-11-04)
 
 This release changes no behavior. It corrects the license text and package metadata, and adds Python 3.14 to the supported versions. pinstack still has no runtime dependencies and still runs on Python 3.9 and later.
